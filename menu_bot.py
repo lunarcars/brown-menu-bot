@@ -74,6 +74,7 @@ HIDE_INGREDIENTS = True
 
 MEAL_ORDER = ["Breakfast", "Brunch", "Lunch", "Dinner"]
 TELEGRAM_LIMIT = 3800  # Telegram's hard limit is 4096; leave headroom
+DIVIDER = "━━━━━━━━━━━━━━"  # line between dining halls
 
 
 # --------------------------------------------------------------------------- fetching
@@ -157,7 +158,9 @@ def build_location_block(feed_loc, loc_cfg, day_key):
             label = html.escape(short_station_name(st["name"], meal_name), quote=False)
             station_lines.append(f"• <i>{label}:</i> " + html.escape(", ".join(items), quote=False))
         if station_lines:
-            lines.append(f"<u>{html.escape(meal_name, quote=False)}</u>")
+            if len(lines) > 1:
+                lines.append("")  # blank line between Lunch and Dinner
+            lines.append(f"<b><u>{html.escape(meal_name, quote=False)}</u></b>")
             lines.extend(station_lines)
 
     if len(lines) == 1:
@@ -175,28 +178,35 @@ def build_message(feed, day):
 
 
 def split_into_messages(title, blocks, footer):
-    """Pack blocks into as few messages as possible, each under Telegram's limit."""
+    """Pack blocks into as few messages as possible, each under Telegram's limit.
+
+    Halls are separated by DIVIDER. If a day is too long for one message, it is
+    split between halls where possible, and a split never leaves a stray divider.
+    """
+    # Each piece is (text, what goes before it when it shares a message with the previous piece).
     pieces = []
-    for block in blocks:
+    for i, block in enumerate(blocks):
+        between_halls = "\n\n" if i == 0 else f"\n\n{DIVIDER}\n\n"
         if len(block) <= TELEGRAM_LIMIT:
-            pieces.append(block)
+            pieces.append((block, between_halls))
             continue
-        chunk = ""  # a single huge block: split it by lines
+        chunk, first = "", True  # a single huge block: split it by lines
         for line in block.split("\n"):
             if chunk and len(chunk) + len(line) + 1 > TELEGRAM_LIMIT:
-                pieces.append(chunk)
-                chunk = ""
+                pieces.append((chunk, between_halls if first else "\n"))
+                chunk, first = "", False
             chunk = f"{chunk}\n{line}" if chunk else line
         if chunk:
-            pieces.append(chunk)
+            pieces.append((chunk, between_halls if first else "\n"))
+    pieces.append((footer, "\n\n"))
 
     messages, current = [], title
-    for piece in pieces + [footer]:
-        if len(current) + len(piece) + 2 > TELEGRAM_LIMIT:
+    for text, sep in pieces:
+        if len(current) + len(sep) + len(text) > TELEGRAM_LIMIT:
             messages.append(current)
-            current = piece
+            current = text
         else:
-            current = f"{current}\n\n{piece}"
+            current = f"{current}{sep}{text}"
     messages.append(current)
     return messages
 
