@@ -1,0 +1,23 @@
+name: Daily dining menu
+
+on:
+  schedule:
+    # Every day at 8:47 AM Providence time. GitHub can start scheduled runs
+    # late when it's busy, so expect it some time before ~9:30.
+    - cron: "47 8 * * *"
+      timezone: "America/New_York"
+  # Adds a "Run workflow" button on the Actions tab for testing.
+  workflow_dispatch:
+
+jobs:
+  send-menu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Send today's menu to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 menu_bot.py
