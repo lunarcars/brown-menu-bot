@@ -1,0 +1,285 @@
+"""
+Brown dining daily menu -> Telegram.
+
+Pulls today's menus from Brown Dining's public menu feed (the same one
+menus.dining.brown.edu uses), keeps only the stations you care about,
+and sends one Telegram message.
+
+Runs on GitHub Actions once a day (see .github/workflows/daily-menu.yml).
+Standard library only - nothing to install.
+
+Local test (prints instead of sending):
+    python3 menu_bot.py --dry-run
+    python3 menu_bot.py --dry-run --date 2026-12-07
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+MENU_URL = "https://esb-level1.brown.edu/services/oit/sys/brown-dining/v1/menus"
+MENU_PAGE = "https://menus.dining.brown.edu"
+TIMEZONE = ZoneInfo("America/New_York")
+
+# ---------------------------------------------------------------------------
+# What to send. Edit this block to change the filters.
+#
+# api_name    exact location name in Brown's feed
+# label       what the message calls it
+# skip_meals  meals never to send
+# mode        "include" = send ONLY the stations listed
+#             "exclude" = send everything EXCEPT the stations listed
+# stations    station names, matched by how the name starts and ignoring
+#             upper/lower case. Andrews adds serving hours to its station
+#             names ("Deli 11a-3p"), so "Deli" still matches. "Halal"
+#             matches both "Halal Lunch" and "Halal Dinner", and "Kosher"
+#             matches "Kosher - Dairy" and "Kosher - Meat".
+# ---------------------------------------------------------------------------
+LOCATIONS = [
+    {
+        "api_name": "Sharpe Refectory",
+        "label": "Ratty",
+        "skip_meals": ["Breakfast"],
+        "mode": "include",
+        "stations": ["Lunch Comforts", "Dinner Comforts", "Halal", "Allergen Aware", "Kosher"],
+    },
+    {
+        "api_name": "Verney-Woolley",
+        "label": "V-Dub",
+        "skip_meals": ["Breakfast"],
+        "mode": "include",
+        "stations": ["Lunch Comforts", "Dinner Comforts", "Lunch Sides", "Action Station", "Special"],
+    },
+    {
+        "api_name": "Andrews Commons",
+        "label": "Andrews",
+        "skip_meals": [],
+        "mode": "exclude",
+        "stations": ["Deli", "Sandwich Bar", "Condiment Station", "Hot Sandwich", "Breakfast Sandwiches"],
+    },
+]
+
+# The feed lists raw ingredients and garnishes separately from real dishes
+# (e.g. "Herb Cilantro", "Scallion Sliced 1/4\"", "Bread Pita" under the halal
+# station). True hides those and keeps only prepared dishes.
+HIDE_INGREDIENTS = True
+
+MEAL_ORDER = ["Breakfast", "Brunch", "Lunch", "Dinner"]
+TELEGRAM_LIMIT = 3800  # Telegram's hard limit is 4096; leave headroom
+
+
+# --------------------------------------------------------------------------- fetching
+
+def fetch_menus(retries=3):
+    """Download the full 7-day feed (about 2.5 MB of JSON)."""
+    req = urllib.request.Request(
+        MENU_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (brown-menu-bot; personal daily digest)",
+        },
+    )
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            last_error = e
+            print(f"Fetch attempt {attempt} failed: {e!r}", file=sys.stderr)
+            if attempt < retries:
+                time.sleep(15 * attempt)
+    raise RuntimeError(f"Could not download the menu feed: {last_error!r}")
+
+
+# --------------------------------------------------------------------------- filtering
+
+def station_wanted(station_name, loc_cfg):
+    name = station_name.strip().lower()
+    hit = any(name.startswith(s.lower()) for s in loc_cfg["stations"])
+    return hit if loc_cfg["mode"] == "include" else not hit
+
+
+def short_station_name(station_name, meal):
+    """'Lunch Comforts' under the Lunch heading -> 'Comforts'; 'Halal Dinner' -> 'Halal'."""
+    cleaned = re.sub(rf"\b{re.escape(meal)}\b", "", station_name, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -,")
+    return cleaned or station_name.strip()
+
+
+def dishes(station):
+    seen, out = set(), []
+    for it in station.get("items") or []:
+        if HIDE_INGREDIENTS and it.get("itemType") == "ingredient":
+            continue
+        name = (it.get("item") or "").strip()
+        key = name.lower()
+        if name and key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def build_location_block(feed_loc, loc_cfg, day_key):
+    """Return the text block for one dining hall."""
+    header = f"<b>{html.escape(loc_cfg['label'].upper(), quote=False)}</b>"
+    if feed_loc is None:
+        return f"{header}\n<i>Not in today's feed.</i>"
+
+    meals = (feed_loc.get("meals") or {}).get(day_key) or []
+    if not meals:
+        return f"{header}\n<i>Closed today.</i>"
+
+    meals = sorted(
+        meals,
+        key=lambda m: MEAL_ORDER.index(m.get("meal")) if m.get("meal") in MEAL_ORDER else 99,
+    )
+    lines = [header]
+    for meal in meals:
+        meal_name = meal.get("meal") or meal.get("name") or "Meal"
+        if meal_name in loc_cfg["skip_meals"]:
+            continue
+        station_lines = []
+        for st in (meal.get("menu") or {}).get("stations") or []:
+            if not station_wanted(st.get("name", ""), loc_cfg):
+                continue
+            items = dishes(st)
+            if not items:
+                continue
+            label = html.escape(short_station_name(st["name"], meal_name), quote=False)
+            station_lines.append(f"• <i>{label}:</i> " + html.escape(", ".join(items), quote=False))
+        if station_lines:
+            lines.append(f"<u>{html.escape(meal_name, quote=False)}</u>")
+            lines.extend(station_lines)
+
+    if len(lines) == 1:
+        lines.append("<i>Nothing from your stations today.</i>")
+    return "\n".join(lines)
+
+
+def build_message(feed, day):
+    day_key = day.isoformat()
+    by_name = {loc.get("name"): loc for loc in feed}
+    title = f"🍽 <b>Brown dining · {day.strftime('%a %b')} {day.day}</b>"
+    blocks = [build_location_block(by_name.get(c["api_name"]), c, day_key) for c in LOCATIONS]
+    footer = f'<a href="{MENU_PAGE}">Full menus</a>'
+    return title, blocks, footer
+
+
+def split_into_messages(title, blocks, footer):
+    """Pack blocks into as few messages as possible, each under Telegram's limit."""
+    pieces = []
+    for block in blocks:
+        if len(block) <= TELEGRAM_LIMIT:
+            pieces.append(block)
+            continue
+        chunk = ""  # a single huge block: split it by lines
+        for line in block.split("\n"):
+            if chunk and len(chunk) + len(line) + 1 > TELEGRAM_LIMIT:
+                pieces.append(chunk)
+                chunk = ""
+            chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            pieces.append(chunk)
+
+    messages, current = [], title
+    for piece in pieces + [footer]:
+        if len(current) + len(piece) + 2 > TELEGRAM_LIMIT:
+            messages.append(current)
+            current = piece
+        else:
+            current = f"{current}\n\n{piece}"
+    messages.append(current)
+    return messages
+
+
+# --------------------------------------------------------------------------- sending
+
+def send_telegram(text):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    body = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Telegram refused the message ({e.code}): {detail}") from None
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram error: {result}")
+
+
+def notify_failure(error):
+    """Best effort: tell you on Telegram that today's menu didn't come through."""
+    if not (os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")):
+        return
+    try:
+        send_telegram(
+            "⚠️ <b>Menu bot couldn't get today's menu.</b>\n"
+            f"<code>{html.escape(str(error), quote=False)[:500]}</code>\n"
+            f'<a href="{MENU_PAGE}">Open menus</a>'
+        )
+    except Exception as e:  # noqa: BLE001 - nothing else to do here
+        print(f"Also failed to send the failure notice: {e!r}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    parser = argparse.ArgumentParser(description="Send Brown dining highlights to Telegram.")
+    parser.add_argument("--dry-run", action="store_true", help="print the message instead of sending it")
+    parser.add_argument("--date", help="YYYY-MM-DD (default: today in Providence)")
+    parser.add_argument("--file", help="read the feed from a saved JSON file instead of downloading")
+    args = parser.parse_args()
+
+    day = date.fromisoformat(args.date) if args.date else datetime.now(TIMEZONE).date()
+
+    try:
+        if args.file:
+            with open(args.file, encoding="utf-8") as f:
+                feed = json.load(f)
+        else:
+            feed = fetch_menus()
+        if not isinstance(feed, list):
+            raise RuntimeError(f"Unexpected feed format: {type(feed).__name__}")
+    except Exception as e:  # noqa: BLE001
+        print(f"ERROR: {e}", file=sys.stderr)
+        if not args.dry_run:
+            notify_failure(e)
+        return 1
+
+    messages = split_into_messages(*build_message(feed, day))
+
+    if args.dry_run:
+        for i, msg in enumerate(messages, 1):
+            print(f"----- message {i}/{len(messages)} ({len(msg)} chars) -----")
+            print(msg)
+        return 0
+
+    for msg in messages:
+        send_telegram(msg)
+        time.sleep(1)
+    print(f"Sent {len(messages)} message(s) for {day.isoformat()}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
