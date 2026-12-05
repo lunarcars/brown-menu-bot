@@ -2,10 +2,10 @@ name: Daily dining menu
 
 on:
   schedule:
-    # Every day at 8:47 AM Providence time. GitHub can start scheduled runs
-    # late when it's busy, so expect it some time before ~9:30.
-    - cron: "47 8 * * *"
-      timezone: "America/New_York"
+    # Every day at 13:47 UTC = 8:47 AM in Providence in winter (EST),
+    # 9:47 AM in summer (EDT). GitHub can start scheduled runs late when
+    # it's busy, so expect it up to ~30 min after that.
+    - cron: "47 13 * * *"
   # Adds a "Run workflow" button on the Actions tab for testing.
   workflow_dispatch:
 
