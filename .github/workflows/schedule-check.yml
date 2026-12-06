@@ -4,7 +4,7 @@ name: Schedule check (temporary)
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "2-59/5 * * * *"
 
 permissions: {}
 
