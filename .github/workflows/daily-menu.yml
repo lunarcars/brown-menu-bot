@@ -1,16 +1,15 @@
 name: Daily dining menu
 
+# Started every morning at 8:47 AM Providence time by a cron-job.org job that
+# presses "Run workflow" through GitHub's API. GitHub's own `schedule:` trigger
+# never fired for this repo, so it is deliberately not used here (having both
+# could also send two messages a day).
 on:
-  schedule:
-    # Every day at 8:47 AM Providence time (GitHub adjusts for daylight saving).
-    # Scheduled runs can start late when GitHub is busy.
-    - cron: "47 8 * * *"
-      timezone: "America/New_York"
-  # Adds a "Run workflow" button on the Actions tab for testing.
+  # The "Run workflow" button, which cron-job.org also uses.
   workflow_dispatch:
 
 permissions:
-  contents: write # only used by the keep-alive step below
+  contents: read
 
 jobs:
   send-menu:
@@ -24,23 +23,3 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 menu_bot.py
-
-      # GitHub pauses scheduled workflows in public repos after 60 days with no
-      # commits. If the last commit is more than 20 days old, this makes a tiny
-      # one (it only updates the .keepalive file) so the schedule never stops.
-      - name: Keep the schedule alive
-        if: always() && github.event_name == 'schedule'
-        run: |
-          last=$(git log -1 --format=%ct)
-          age_days=$(( ($(date +%s) - last) / 86400 ))
-          echo "Last commit was $age_days day(s) ago."
-          if [ "$age_days" -lt 20 ]; then
-            echo "Recent enough, nothing to do."
-            exit 0
-          fi
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .keepalive
-          git commit -m "Keep the daily schedule active"
-          git push
