@@ -45,6 +45,9 @@ TIMEZONE = ZoneInfo("America/New_York")
 # only_items  (optional) only list dishes whose name contains one of these,
 #             ignoring upper/lower case. If none is on today's menu, the
 #             message says so (e.g. "No Beef Burger today.").
+# skip_items  (optional) per station: hide dishes whose name contains any of
+#             these words. Keyed by how the station name starts, e.g.
+#             {"Grain Bowl": ["Rice", "Dressing"]}.
 # ---------------------------------------------------------------------------
 LOCATIONS = [
     {
@@ -74,6 +77,12 @@ LOCATIONS = [
         "skip_meals": [],
         "mode": "include",
         "stations": ["Grain Bowl", "Dinner Comforts"],
+        # The Grain Bowl lists the same bases, toppings and dressings every
+        # day; hide them so only that day's proteins (the bowl "type") show.
+        "skip_items": {
+            "Grain Bowl": ["Rice", "Quinoa", "Hummus", "Pickled Red Onion",
+                           "Black Bean Salsa", "Cucumber Chickpea Salad", "Dressing"],
+        },
     },
     {
         "api_name": "Josiah's",
@@ -134,9 +143,18 @@ def short_station_name(station_name, meal):
     return cleaned or station_name.strip()
 
 
-def dishes(station, only_items=None):
+def skip_for_station(station_name, loc_cfg):
+    name = station_name.strip().lower()
+    for prefix, words in (loc_cfg.get("skip_items") or {}).items():
+        if name.startswith(prefix.lower()):
+            return words
+    return []
+
+
+def dishes(station, only_items=None, skip_items=None):
     seen, out = set(), []
     wanted = [w.lower() for w in only_items or []]
+    unwanted = [w.lower() for w in skip_items or []]
     for it in station.get("items") or []:
         name = (it.get("item") or "").strip()
         key = name.lower()
@@ -145,6 +163,8 @@ def dishes(station, only_items=None):
             if not any(w in key for w in wanted):
                 continue
         elif HIDE_INGREDIENTS and it.get("itemType") == "ingredient":
+            continue
+        if any(w in key for w in unwanted):
             continue
         if name and key not in seen:
             seen.add(key)
@@ -175,7 +195,7 @@ def build_location_block(feed_loc, loc_cfg, day_key):
         for st in (meal.get("menu") or {}).get("stations") or []:
             if not station_wanted(st.get("name", ""), loc_cfg):
                 continue
-            items = dishes(st, loc_cfg.get("only_items"))
+            items = dishes(st, loc_cfg.get("only_items"), skip_for_station(st["name"], loc_cfg))
             if not items:
                 continue
             label = html.escape(short_station_name(st["name"], meal_name), quote=False)
